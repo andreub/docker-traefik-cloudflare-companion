@@ -28,10 +28,13 @@ jobs:
         env:
           TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
           TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
+          TELEGRAM_TOPIC: ${{ secrets.TELEGRAM_TOPIC_DEPENDABOT }} # forum topic; empty = General
+          LABEL: ${{ vars.TELEGRAM_HOST_LABEL }}
           TEXT: "🧪 ${{ github.repository }}: Dependabot notifications are set up."
         run: |
           curl -sSf -o /dev/null https://api.telegram.org/bot${TELEGRAM_BOT_TOKEN}/sendMessage \
-            --data-urlencode chat_id="$TELEGRAM_CHAT_ID" --data-urlencode text="$TEXT"
+            --data-urlencode chat_id="$TELEGRAM_CHAT_ID" --data-urlencode text="${LABEL:+$LABEL · }$TEXT" \
+            ${TELEGRAM_TOPIC:+--data-urlencode message_thread_id="$TELEGRAM_TOPIC"}
 
   automerge:
     if: >-
@@ -80,6 +83,8 @@ jobs:
         env:
           TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
           TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
+          TELEGRAM_TOPIC: ${{ secrets.TELEGRAM_TOPIC_DEPENDABOT }} # forum topic; empty = General
+          LABEL: ${{ vars.TELEGRAM_HOST_LABEL }}
           DECISION: ${{ steps.pr.outputs.decision }}
           MERGE_OUTCOME: ${{ job.status }}
           TITLE: ${{ steps.pr.outputs.title }}
@@ -97,5 +102,6 @@ jobs:
           esac
           text=$(printf '%s\n%s\n%s' "$head" "$TITLE" "$URL")
           curl -sSf -o /dev/null https://api.telegram.org/bot${TELEGRAM_BOT_TOKEN}/sendMessage \
-            --data-urlencode chat_id="$TELEGRAM_CHAT_ID" --data-urlencode text="$text" \
+            --data-urlencode chat_id="$TELEGRAM_CHAT_ID" --data-urlencode text="${LABEL:+$LABEL · }$text" \
+            ${TELEGRAM_TOPIC:+--data-urlencode message_thread_id="$TELEGRAM_TOPIC"} \
             --data-urlencode disable_web_page_preview=true
