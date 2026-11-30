@@ -24,6 +24,9 @@ jobs:
     steps:
       - uses: actions/checkout@v7
 
+      # arm64 is built under emulation (e.g. Raspberry Pi hosts)
+      - uses: docker/setup-qemu-action@v4
+
       - uses: docker/setup-buildx-action@v4
 
       - id: meta
@@ -46,6 +49,15 @@ jobs:
           tags: tcc:ci
           cache-from: type=gha
           cache-to: type=gha,mode=max
+
+      # Pull requests don't push: make sure every published platform still builds.
+      - name: Build all platforms (pull requests)
+        if: github.event_name == 'pull_request'
+        uses: docker/build-push-action@v7
+        with:
+          context: .
+          platforms: linux/amd64,linux/arm64
+          cache-from: type=gha
 
       - name: Security checks (brotli, root CAs, certifi)
         run: .github/scripts/security-check.sh image tcc:ci
@@ -87,7 +99,7 @@ jobs:
         uses: docker/build-push-action@v7
         with:
           context: .
-          platforms: linux/amd64
+          platforms: linux/amd64,linux/arm64
           push: true
           tags: ${{ steps.meta.outputs.tags }}
           labels: ${{ steps.meta.outputs.labels }}

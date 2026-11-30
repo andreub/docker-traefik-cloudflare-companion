@@ -81,7 +81,7 @@ The following image tags are available along with their tagged release based on 
 | Alpine       | `:latest` |
 
 #### Multi Architecture
-Images are built primarily for `amd64` architecture, and may also include builds for `arm/v6`, `arm/v7`, `arm64` and others. These variants are all unsupported. Consider [sponsoring](https://github.com/sponsors/tiredofit) my work so that I can work with various hardware. To see if this image supports multiple architecures, type `docker manifest (image):(tag)`
+This fork publishes `linux/amd64` and `linux/arm64` images (`ghcr.io/andreub/docker-traefik-cloudflare-companion`). Check with `docker manifest inspect (image):(tag)`.
 
 ## Configuration
 
