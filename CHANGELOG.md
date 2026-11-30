@@ -1,3 +1,9 @@
+## 7.4.0-andreub.6 2026-11-30 <andreub@github>
+
+   ### Added
+      - Images are published for `linux/arm64` as well as `linux/amd64` (built with QEMU); pull requests build both platforms
+
+
 ## 7.4.0-andreub.5 2026-11-07 <andreub@github>
 
    ### Fixed
