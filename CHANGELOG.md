@@ -1,3 +1,15 @@
+## 7.4.0-andreub.7 2026-12-06 <andreub@github>
+
+   ### Added
+      - `DOMAIN<N>_PRUNE=true`: delete CNAME records (same `DOMAIN<N>_COMMENT`, pointing at the zone's target domain) whose host has disappeared from Traefik, after 2 consecutive successful polls. Requires `DOMAIN<N>_COMMENT`, `ENABLE_TRAEFIK_POLL=true` and `ENABLE_DOCKER_POLL=false`; honours `DRY_RUN`
+      - Unit tests (`pytest`) and a `test` job in CI
+      - Documented `CLOUDFLARE_BASE_URL` (the SDK reads it) to use a Cloudflare-API-compatible gateway
+
+   ### Changed
+      - A host belongs to a zone only if it equals the zone name or ends with `.<zone>` (was a substring match, so `a.example.org.evil.net` matched `example.org`); same for `DOMAIN<N>_EXCLUDED_SUB_DOMAINS`
+      - The script can be imported without side effects (startup moved into `main()`)
+
+
 ## 7.4.0-andreub.6 2026-11-30 <andreub@github>
 
    ### Added

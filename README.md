@@ -162,6 +162,8 @@ Be sure to view the following repositories to understand all the customizable op
 | `DOMAIN2_PROXIED`              | Domain 1 True or False if proxied                                                                                                                    |         |
 | `DOMAIN2_TARGET_DOMAIN`        | (optional specify target_domain for Domain 2, overriding the default value from TARGET_DOMAIN)                                                       |         |
 | `DOMAIN2_EXCLUDED_SUB_DOMAINS` | (optional specify sub domain trees to be ignored in lables) ex: `DOMAIN2_EXCLUDED_SUB_DOMAINS=int` would not create a CNAME for `*.int.example2.com` |         |
+| `DOMAIN1_COMMENT`              | (optional) Comment set on every record created or updated for Domain 1 (required for `DOMAIN1_PRUNE`)                                                |         |
+| `DOMAIN1_PRUNE`                | (optional) `TRUE` to delete records of Domain 1 whose host disappeared from Traefik, see [Pruning](#pruning-stale-records)                          | `FALSE` |
 | `DOMAIN3....`                  | And so on..                                                                                                                                          |         |
 | `DEFAULT_TTL`                  | TTL to apply to records (1 = automatic, valid values: 60-86400 or 30-86400 for enterprise)                                                           | `1`     |
 
@@ -181,6 +183,24 @@ Be sure to view the following repositories to understand all the customizable op
 | `TRAEFIK_EXCLUDED_HOST...` | (optional traefik host exclude pattern 2 - N)                                    |                      |
 | `REFRESH_ENTRIES`          | If record exists, update entry with new values `TRUE` or `FALSE`                 | `FALSE`              |
 
+
+| `CLOUDFLARE_BASE_URL`          | Read by the Cloudflare SDK: point the app at a Cloudflare-API-v4-compatible gateway (e.g. cf-dns-gateway) instead of `https://api.cloudflare.com/client/v4` |         |
+
+#### Zone matching
+
+A discovered host belongs to a zone (`DOMAIN<N>`) only if it equals the zone name or ends with `.<zone>` (case-insensitive). `a.example.org` matches `example.org`; `a.example.org.evil.net` and `xexample.org` do not. The same rule applies to `DOMAIN<N>_EXCLUDED_SUB_DOMAINS`. (Older releases used a substring match.)
+
+#### Pruning stale records
+
+With `DOMAIN<N>_PRUNE=TRUE` the app deletes records of that zone when their host is no longer served by Traefik. Safety rules:
+
+- `DOMAIN<N>_COMMENT` is required: only `CNAME` records carrying exactly that comment **and** pointing at the zone's target domain are ever considered. Records with another comment or another target (e.g. a proxied CNAME to a tunnel) are never touched.
+- Only Traefik polling is trusted: startup fails if `ENABLE_TRAEFIK_POLL` is not `TRUE` or `ENABLE_DOCKER_POLL` is `TRUE`.
+- A record is deleted only after its host is missing in 2 consecutive successful polls. A poll that fails (timeout, error, non-200) or returns no routers is ignored: nothing is pruned and the counters do not change. A host that comes back resets its counter.
+- Hosts removed by the include/exclude filters count as missing; hosts under `DOMAIN<N>_EXCLUDED_SUB_DOMAINS` are never pruned.
+- `DRY_RUN=TRUE` only logs "would delete ...".
+- After a deletion the host is forgotten, so it is recreated if it reappears.
+- Records created before the comment was configured are not adopted (and so are never pruned); add the comment to them by hand if you want them managed.
 
 #### Docker Secrets
 
