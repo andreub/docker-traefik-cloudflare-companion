@@ -19,7 +19,19 @@ env:
   IMAGE: ghcr.io/${{ github.repository_owner }}/docker-traefik-cloudflare-companion
 
 jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-python@v6
+        with:
+          python-version: "3.x"
+      # docker is a py3-docker Alpine package in the image, not in requirements.txt
+      - run: pip install -r requirements.txt docker pytest
+      - run: pytest -q
+
   build:
+    needs: test
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7

@@ -104,6 +104,7 @@ def init_doms_from_env():
                 'target_domain': os.environ.get("{}_TARGET_DOMAIN".format(k), target_domain),
                 'comment': os.environ.get("{}_COMMENT".format(k)),
                 'excluded_sub_domains': list(filter(None, os.environ.get("{}_EXCLUDED_SUB_DOMAINS".format(k), "").split(','))),
+                'prune': os.environ.get("{}_PRUNE".format(k), "FALSE").strip().upper() == "TRUE",
             }
 
             doms.append(dom)
@@ -115,6 +116,22 @@ def init_doms_from_env():
         logger.debug("Domain Configuration: %s", dom)
 
     return doms
+
+
+def validate_prune(doms):
+    """Return a list of error messages for unsafe DOMAIN<N>_PRUNE settings."""
+    errors = []
+    for dom in doms:
+        if not dom.get('prune'):
+            continue
+        label = dom['name']
+        if not dom.get('comment'):
+            errors.append("{}: PRUNE requires a non-empty COMMENT (only records with that comment are pruned)".format(label))
+        if ENABLE_TRAEFIK_POLL is not True:
+            errors.append("{}: PRUNE requires ENABLE_TRAEFIK_POLL=true (with a valid Traefik poll URL)".format(label))
+        if ENABLE_DOCKER_POLL is True:
+            errors.append("{}: PRUNE requires ENABLE_DOCKER_POLL=false (prune only trusts the Traefik view)".format(label))
+    return errors
 
 
 def init_traefik_from_env():
@@ -146,15 +163,27 @@ def init_traefik_from_env():
     return traefik_included_hosts, traefik_excluded_hosts
 
 
-def is_domain_excluded(name, dom):
+def _norm(name):
+    return name.strip().rstrip('.').lower()
+
+
+def in_zone(name, zone_name):
+    """True if name is the zone apex or a subdomain of it (suffix match, case-insensitive)."""
+    n = _norm(name)
+    z = _norm(zone_name)
+    return n == z or n.endswith('.' + z)
+
+
+def is_domain_excluded(name, dom, quiet=False):
     excluded_sub_domains = dom['excluded_sub_domains']
 
     for sub_dom in excluded_sub_domains:
 
         fqdn_with_sub_dom = sub_dom + '.' + dom['name']
 
-        if name.find(fqdn_with_sub_dom) != -1:
-            logger.info('Ignoring %s because it falls until excluded sub domain: %s', name, sub_dom)
+        if in_zone(name, fqdn_with_sub_dom):
+            if not quiet:
+                logger.info('Ignoring %s because it falls until excluded sub domain: %s', name, sub_dom)
             return True
 
     return False
@@ -173,7 +202,7 @@ def point_domain(name, domain_infos):
         if name == domain_info['target_domain']:
             continue
 
-        if name.find(domain_info['name']) >= 0:
+        if in_zone(name, domain_info['name']):
             if is_domain_excluded(name, domain_info):
                 continue
 
@@ -353,7 +382,13 @@ def check_service_t2(s):
     return mappings
 
 def check_traefik(included_hosts, excluded_hosts):
+    return poll_traefik(included_hosts, excluded_hosts)[0]
+
+
+def poll_traefik(included_hosts, excluded_hosts):
+    """Return (mappings, ok). ok is True only if the poll succeeded and returned at least one router."""
     mappings = {}
+    ok = False
     logger.debug("Called check_traefik")
     if TRAEFIK_VERSION == "2":
         try:
@@ -361,10 +396,16 @@ def check_traefik(included_hosts, excluded_hosts):
             routers = r.json() if r.ok else None
         except (requests.RequestException, ValueError) as ex:
             logger.error("Traefik poll failed (%s): %s", TRAEFIK_POLL_URL, ex)
-            return mappings
+            return mappings, False
+        if not isinstance(routers, list) and routers is not None:
+            logger.error("Traefik poll failed (%s): unexpected response", TRAEFIK_POLL_URL)
+            routers = None
+            r = None
         if routers is None:
-            logger.error("Traefik poll failed (%s): HTTP %s", TRAEFIK_POLL_URL, r.status_code)
+            if r is not None:
+                logger.error("Traefik poll failed (%s): HTTP %s", TRAEFIK_POLL_URL, r.status_code)
         else:
+            ok = len(routers) >= 1
             for router in routers:
                 if "status" in router and router["status"] == "enabled":
                     if "name" in router and "rule" in router:
@@ -394,11 +435,79 @@ def check_traefik(included_hosts, excluded_hosts):
                                 else:
                                     logger.debug("Traefik Router Name: %s with Hostname %s: Not Match Include", name, extracted_domains[0])
 
-    return mappings
+    return mappings, ok
 
 
 def check_traefik_and_sync_mappings(included_hosts, excluded_hosts, domain_infos):
-    sync_mappings(check_traefik(included_hosts, excluded_hosts),domain_infos)
+    mappings, ok = poll_traefik(included_hosts, excluded_hosts)
+    sync_mappings(mappings, domain_infos)
+    if ok:
+        prune_mappings(mappings, domain_infos)
+    else:
+        logger.debug("Skipping prune: Traefik poll failed or returned no routers")
+
+
+# (zone_id, name) -> consecutive successful polls in which the record's host was missing
+prune_misses = {}
+PRUNE_MISSES_NEEDED = 2
+
+
+def prune_mappings(mappings, domain_infos):
+    for dom in domain_infos:
+        if not dom.get('prune'):
+            continue
+        try:
+            prune_zone(dom, mappings)
+        except Exception as ex:
+            logger.error('** prune %s - %s', dom['name'], ex)
+
+
+def prune_zone(dom, mappings):
+    zone_id = dom['zone_id']
+    comment = dom['comment']
+    if not comment:
+        return
+    hosts = set(_norm(h) for h in mappings if in_zone(h, dom['name']) and not is_domain_excluded(h, dom, quiet=True))
+    try:
+        records = list(cf.dns.records.list(zone_id=zone_id, type="CNAME", comment={"exact": comment}))
+    except CloudflareAPIError as ex:
+        logger.error('** %s - could not list DNS records for prune: %s', dom['name'], ex)
+        return
+
+    seen = set()
+    for record in records:
+        if record.content is None or _norm(record.content) != _norm(dom['target_domain']):
+            continue
+        if getattr(record, 'comment', comment) != comment:
+            continue
+        rname = _norm(record.name)
+        if not in_zone(rname, dom['name']) or is_domain_excluded(rname, dom, quiet=True):
+            continue
+        key = (zone_id, rname)
+        seen.add(key)
+        if rname in hosts:
+            prune_misses[key] = 0
+            continue
+        prune_misses[key] = prune_misses.get(key, 0) + 1
+        if prune_misses[key] < PRUNE_MISSES_NEEDED:
+            logger.info("Prune: %s not in Traefik (%d/%d)", rname, prune_misses[key], PRUNE_MISSES_NEEDED)
+            continue
+        if DRY_RUN:
+            logger.info("DRY-RUN: would delete %s (record %s) from zone %s", rname, record.id, zone_id)
+        else:
+            try:
+                cf.dns.records.delete(dns_record_id=record.id, zone_id=zone_id)
+            except CloudflareAPIError as ex:
+                logger.error('** %s - could not delete record: %s', rname, ex)
+                continue
+            logger.info("Pruned record %s (gone from Traefik)", rname)
+        prune_misses[key] = 0
+        for h in [h for h in synced_mappings if _norm(h) == rname]:
+            del synced_mappings[h]
+
+    # Records that vanished by themselves: forget their counters
+    for key in [k for k in prune_misses if k[0] == zone_id and k not in seen]:
+        del prune_misses[key]
 
 
 def add_to_mappings(current_mappings, mappings):
@@ -465,148 +574,162 @@ def get_secret_by_env(envvar_name):
         os.environ[envvar_name] = secret_value
         return secret_value
 
-try:
-    # Check for uppercase docker secrets or env variables
-    email = get_secret_by_env('CF_EMAIL')
-    token = get_secret_by_env('CF_TOKEN')
+def main():
+    global email, token, target_domain, domain, DRY_RUN, REFRESH_ENTRIES
+    global ENABLE_DOCKER_POLL, DOCKER_SWARM_MODE, ENABLE_TRAEFIK_POLL
+    global cf, client, api, doms
 
-    # Check for any cf zone id based on the respective domain env var existing
-    RX_DOMS = re.compile('^DOMAIN[0-9]+$', re.IGNORECASE)
-    for env in os.environ:
-        if not RX_DOMS.match(env):
-            continue
+    try:
+        # Check for uppercase docker secrets or env variables
+        email = get_secret_by_env('CF_EMAIL')
+        token = get_secret_by_env('CF_TOKEN')
 
-        get_secret_by_env("{}_ZONE_ID".format(env))
+        # Check for any cf zone id based on the respective domain env var existing
+        RX_DOMS = re.compile('^DOMAIN[0-9]+$', re.IGNORECASE)
+        for env in os.environ:
+            if not RX_DOMS.match(env):
+                continue
 
-    # Check for lowercase docker secrets
+            get_secret_by_env("{}_ZONE_ID".format(env))
+
+        # Check for lowercase docker secrets
+        if not email:
+            email = get_docker_secret('CF_EMAIL', autocast_name=True, getenv=True)
+        if not token:
+            token = get_docker_secret('CF_TOKEN', autocast_name=True, getenv=True)
+
+        target_domain = os.environ['TARGET_DOMAIN']
+        domain = os.environ['DOMAIN1']
+
+    except KeyError as e:
+        sys.exit("ERROR: {} not defined".format(e))
+
+    if DRY_RUN.lower() == "true":
+        DRY_RUN = True
+    elif DRY_RUN.lower() == "false":
+        DRY_RUN = False
+
+    if REFRESH_ENTRIES.lower() == "true":
+        REFRESH_ENTRIES = True
+    elif REFRESH_ENTRIES.lower() == "false":
+        REFRESH_ENTRIES = False
+
+    if ENABLE_DOCKER_POLL.lower() == "true":
+        ENABLE_DOCKER_POLL = True
+    elif ENABLE_DOCKER_POLL.lower() == "false":
+        ENABLE_DOCKER_POLL = False
+
+    if DOCKER_SWARM_MODE.lower() == "true":
+        DOCKER_SWARM_MODE = True
+    elif DOCKER_SWARM_MODE.lower() == "false":
+        DOCKER_SWARM_MODE = False
+
+    if ENABLE_TRAEFIK_POLL.lower() == "true":
+        ENABLE_TRAEFIK_POLL = True
+    elif ENABLE_TRAEFIK_POLL.lower() == "false":
+        ENABLE_TRAEFIK_POLL = False
+
+    if not ENABLE_DOCKER_POLL and DOCKER_SWARM_MODE:
+        sys.exit("ERROR: Cannot enable DOCKER_SWARM_MODE without enabling ENABLE_DOCKER_POLL=true")
+
+    if DRY_RUN:
+        logger.warning("Dry Run: %s", DRY_RUN)
+    logger.debug("Docker Polling: %s", ENABLE_DOCKER_POLL)
+    logger.debug("Swarm Mode: %s", DOCKER_SWARM_MODE)
+    logger.debug("Refresh Entries: %s", REFRESH_ENTRIES)
+    logger.debug("Traefik Version: %s", TRAEFIK_VERSION)
+    logger.debug("Default TTL: %s", DEFAULT_TTL)
+
     if not email:
-        email = get_docker_secret('CF_EMAIL', autocast_name=True, getenv=True)
-    if not token:
-        token = get_docker_secret('CF_TOKEN', autocast_name=True, getenv=True)
-
-    target_domain = os.environ['TARGET_DOMAIN']
-    domain = os.environ['DOMAIN1']
-
-except KeyError as e:
-    exit("ERROR: {} not defined".format(e))
-
-if DRY_RUN.lower() == "true":
-    DRY_RUN = True
-elif DRY_RUN.lower() == "false":
-    DRY_RUN = False
-
-if REFRESH_ENTRIES.lower() == "true":
-    REFRESH_ENTRIES = True
-elif REFRESH_ENTRIES.lower() == "false":
-    REFRESH_ENTRIES = False
-
-if ENABLE_DOCKER_POLL.lower() == "true":
-    ENABLE_DOCKER_POLL = True
-elif ENABLE_DOCKER_POLL.lower() == "false":
-    ENABLE_DOCKER_POLL = False
-
-if DOCKER_SWARM_MODE.lower() == "true":
-    DOCKER_SWARM_MODE = True
-elif DOCKER_SWARM_MODE.lower() == "false":
-    DOCKER_SWARM_MODE = False
-
-if ENABLE_TRAEFIK_POLL.lower() == "true":
-    ENABLE_TRAEFIK_POLL = True
-elif ENABLE_TRAEFIK_POLL.lower() == "false":
-    ENABLE_TRAEFIK_POLL = False
-
-if not ENABLE_DOCKER_POLL and DOCKER_SWARM_MODE:
-    exit("ERROR: Cannot enable DOCKER_SWARM_MODE without enabling ENABLE_DOCKER_POLL=true")
-
-if DRY_RUN:
-    logger.warning("Dry Run: %s", DRY_RUN)
-logger.debug("Docker Polling: %s", ENABLE_DOCKER_POLL)
-logger.debug("Swarm Mode: %s", DOCKER_SWARM_MODE)
-logger.debug("Refresh Entries: %s", REFRESH_ENTRIES)
-logger.debug("Traefik Version: %s", TRAEFIK_VERSION)
-logger.debug("Default TTL: %s", DEFAULT_TTL)
-
-if not email:
-    logger.debug("API Mode: Scoped")
-    cf = Cloudflare(api_token=token)
-else:
-    logger.debug("API Mode: Global")
-    cf = Cloudflare(api_email=email, api_key=token)
+        logger.debug("API Mode: Scoped")
+        cf = Cloudflare(api_token=token)
+    else:
+        logger.debug("API Mode: Global")
+        cf = Cloudflare(api_email=email, api_key=token)
 
 
-if ENABLE_TRAEFIK_POLL:
-    if TRAEFIK_VERSION == "2":
-        if uri_valid(TRAEFIK_POLL_URL):
-            logger.debug("Traefik Poll Url: %s", TRAEFIK_POLL_URL)
-            logger.debug("Traefik Poll Seconds: %s", TRAEFIK_POLL_SECONDS)
+    if ENABLE_TRAEFIK_POLL:
+        if TRAEFIK_VERSION == "2":
+            if uri_valid(TRAEFIK_POLL_URL):
+                logger.debug("Traefik Poll Url: %s", TRAEFIK_POLL_URL)
+                logger.debug("Traefik Poll Seconds: %s", TRAEFIK_POLL_SECONDS)
+            else:
+                ENABLE_TRAEFIK_POLL = False
+                logger.error("Traefik Polling Mode disabled because traefik url is invalid: %s", TRAEFIK_POLL_URL)
         else:
             ENABLE_TRAEFIK_POLL = False
-            logger.error("Traefik Polling Mode disabled because traefik url is invalid: %s", TRAEFIK_POLL_URL)
-    else:
-        ENABLE_TRAEFIK_POLL = False
-        logger.error("Traefik Polling Mode disabled because traefik version is not 2")
+            logger.error("Traefik Polling Mode disabled because traefik version is not 2")
 
-logger.debug("Traefik Polling Mode: %s", False)
+    logger.debug("Traefik Polling Mode: %s", ENABLE_TRAEFIK_POLL)
 
-if ENABLE_DOCKER_POLL:
-    client = docker.from_env()
+    if ENABLE_DOCKER_POLL:
+        client = docker.from_env()
 
-    if DOCKER_SWARM_MODE:
-        DOCKER_HOST = os.environ.get('DOCKER_HOST', None)
-        api = docker.APIClient(base_url=DOCKER_HOST)
+        if DOCKER_SWARM_MODE:
+            DOCKER_HOST = os.environ.get('DOCKER_HOST', None)
+            api = docker.APIClient(base_url=DOCKER_HOST)
 
-doms = init_doms_from_env()
-traefik_included_hosts, traefik_excluded_hosts = init_traefik_from_env()
+    doms = init_doms_from_env()
+    prune_errors = validate_prune(doms)
+    if prune_errors:
+        for msg in prune_errors:
+            logger.error("ERROR: %s", msg)
+        sys.exit("ERROR: invalid DOMAIN<N>_PRUNE configuration")
+    traefik_included_hosts, traefik_excluded_hosts = init_traefik_from_env()
 
-sync_mappings(get_initial_mappings(traefik_included_hosts, traefik_excluded_hosts), doms)
+    sync_mappings(get_initial_mappings(traefik_included_hosts, traefik_excluded_hosts), doms)
 
-if ENABLE_TRAEFIK_POLL:
-    logger.debug("Starting traefik router polling")
-    traefik_poll = RepeatedTimer(TRAEFIK_POLL_SECONDS, check_traefik_and_sync_mappings, args=(traefik_included_hosts, traefik_excluded_hosts, doms))
-    traefik_poll.start()
-    atexit.register(traefik_poll.cancel)
+    if ENABLE_TRAEFIK_POLL:
+        logger.debug("Starting traefik router polling")
+        traefik_poll = RepeatedTimer(TRAEFIK_POLL_SECONDS, check_traefik_and_sync_mappings, args=(traefik_included_hosts, traefik_excluded_hosts, doms))
+        traefik_poll.start()
+        atexit.register(traefik_poll.cancel)
 
-logger.debug("Starting event watch routines")
+    logger.debug("Starting event watch routines")
 
-t = datetime.now().strftime("%s")
+    t = datetime.now().strftime("%s")
 
-logger.debug("Time: %s", t)
+    logger.debug("Time: %s", t)
 
-if ENABLE_DOCKER_POLL:
-    forever=0
-    while (forever < 777):
-        for event in client.events(since=t, filters={'Type': 'service', 'Action': u'update', 'status': u'start'}, decode=True):
-            new_mappings = {}
-            if event.get(u'status') == u'start':
-                try:
-                    if TRAEFIK_VERSION == "1":
-                        add_to_mappings(new_mappings, check_container_t1(client.containers.get(event.get(u'id'))))
-                        if DOCKER_SWARM_MODE:
-                            add_to_mappings(new_mappings, check_service_t1(client.services.get(event.get(u'id'))))
-                    elif TRAEFIK_VERSION == "2":
-                        add_to_mappings(new_mappings, check_container_t2(client.containers.get(event.get(u'id'))))
-                        if DOCKER_SWARM_MODE:
-                            add_to_mappings(new_mappings, check_service_t2(client.services.get(event.get(u'id'))))
-
-                except docker.errors.NotFound as e:
-                    forever=778
-                    pass
-
-            if DOCKER_SWARM_MODE:
-                if event.get(u'Action') == u'update':
+    if ENABLE_DOCKER_POLL:
+        forever=0
+        while (forever < 777):
+            for event in client.events(since=t, filters={'Type': 'service', 'Action': u'update', 'status': u'start'}, decode=True):
+                new_mappings = {}
+                if event.get(u'status') == u'start':
                     try:
                         if TRAEFIK_VERSION == "1":
-                            node_id = event.get(u'Actor').get(u'ID')
-                            logger.debug("Detected Update on node: %s", node_id)
-                            add_to_mappings(new_mappings, check_service_t1(node_id))
+                            add_to_mappings(new_mappings, check_container_t1(client.containers.get(event.get(u'id'))))
+                            if DOCKER_SWARM_MODE:
+                                add_to_mappings(new_mappings, check_service_t1(client.services.get(event.get(u'id'))))
                         elif TRAEFIK_VERSION == "2":
-                            node_id = event.get(u'Actor').get(u'ID')
-                            service_id = client.services.list()
-                            logger.debug("Detected Update on node: %s", node_id)
-                            add_to_mappings(new_mappings, check_service_t2(node_id))
+                            add_to_mappings(new_mappings, check_container_t2(client.containers.get(event.get(u'id'))))
+                            if DOCKER_SWARM_MODE:
+                                add_to_mappings(new_mappings, check_service_t2(client.services.get(event.get(u'id'))))
 
                     except docker.errors.NotFound as e:
                         forever=778
                         pass
 
-            sync_mappings(new_mappings, doms)
+                if DOCKER_SWARM_MODE:
+                    if event.get(u'Action') == u'update':
+                        try:
+                            if TRAEFIK_VERSION == "1":
+                                node_id = event.get(u'Actor').get(u'ID')
+                                logger.debug("Detected Update on node: %s", node_id)
+                                add_to_mappings(new_mappings, check_service_t1(node_id))
+                            elif TRAEFIK_VERSION == "2":
+                                node_id = event.get(u'Actor').get(u'ID')
+                                service_id = client.services.list()
+                                logger.debug("Detected Update on node: %s", node_id)
+                                add_to_mappings(new_mappings, check_service_t2(node_id))
+
+                        except docker.errors.NotFound as e:
+                            forever=778
+                            pass
+
+                sync_mappings(new_mappings, doms)
+
+
+if __name__ == "__main__":
+    main()
